@@ -131,7 +131,7 @@ function Prompt-Restart {
     if ($NoRestartPrompt) { return }
 
     $title   = 'Windows 更新一键开关 - 重启确认'
-    $message = "$ActionLabel。`n`n重启计算机后设置将完全生效。是否立即重启？`n`n（点击“否”可稍后手动重启）"
+    $message = "$ActionLabel。`n`n重启计算机后设置将完全生效。是否立即重启？`n`n（点击[否]可稍后手动重启）"
 
     $wantRestart = $false
     try {

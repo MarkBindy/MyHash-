@@ -1,5 +1,5 @@
 <#
-    Windows 更新一键开关 v2.0
+    Windows 更新一键开关 v2.1
     ============================================================
     完全对应组策略 gpedit.msc 三步操作，直接读写官方策略注册表：
     不删系统文件、不改 TrustedInstaller 权限、不用第三方工具，
@@ -17,8 +17,7 @@
        “允许自动更新立即安装” = 已禁用
        ...\WindowsUpdate\AU\AutoInstallMinorUpdates = 0
 
-    恢复 = 删除以上策略值（以及加强项），仅在子键完全为空时清理空键，
-           并将相关服务与计划任务恢复为 Windows 默认状态。
+    恢复 = 优先按禁用前备份精确恢复策略值、服务和计划任务；无备份时仅清除本工具策略值。
     家庭版没有 gpedit.msc 也能正常使用。
     ============================================================
     用法：双击同目录下的 Windows-Update-Switch.bat 即可（自动申请管理员权限）。
@@ -180,18 +179,138 @@ function Prompt-Restart {
     }
 }
 
+
+# ---------------- 原始状态备份（用于精确恢复） ----------------
+$StateDir  = Join-Path $env:ProgramData 'WindowsUpdateSwitch'
+$StateFile = Join-Path $StateDir 'original-state.json'
+
+function Save-OriginalState {
+    if (Test-Path -LiteralPath $StateFile) { return $true }
+    try {
+        New-Item -ItemType Directory -Path $StateDir -Force -ErrorAction Stop | Out-Null
+        $regItems = @(
+            @{ Path = $WU;   Name = 'SetDisableUXWUAccess' },
+            @{ Path = $WUAU; Name = 'NoAUShutdownOption' },
+            @{ Path = $WUAU; Name = 'AutoInstallMinorUpdates' },
+            @{ Path = $WUAU; Name = 'NoAutoUpdate' },
+            @{ Path = $WAAS; Name = 'Start' }
+        )
+        $registry = @()
+        foreach ($entry in $regItems) {
+            $base = $null
+            try {
+                $sub = $entry.Path -replace '^HKLM:\\',''
+                $base = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($sub, $false)
+                $exists = ($null -ne $base -and $base.GetValueNames() -contains $entry.Name)
+                $kind = $null; $value = $null
+                if ($exists) {
+                    $kind = [string]$base.GetValueKind($entry.Name)
+                    $value = $base.GetValue($entry.Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                }
+                $registry += [pscustomobject]@{ Path=$entry.Path; Name=$entry.Name; Exists=$exists; Kind=$kind; Value=$value }
+            }
+            finally { if ($null -ne $base) { $base.Dispose() } }
+        }
+        $services = @()
+        foreach ($name in @('wuauserv','UsoSvc')) {
+            $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
+            if ($null -ne $svc) {
+                $services += [pscustomobject]@{ Name=$name; StartType=[string]$svc.StartType; Status=[string]$svc.Status }
+            }
+        }
+        $tasks = @()
+        try {
+            foreach ($task in @(Get-ScheduledTask -TaskPath $TASKPATH -ErrorAction Stop)) {
+                $tasks += [pscustomobject]@{ TaskPath=$task.TaskPath; TaskName=$task.TaskName; Enabled=[bool]$task.Settings.Enabled }
+            }
+        } catch {
+            Write-Host "    [提示] 无法读取计划任务状态；本次不会更改无法备份的任务：$($_.Exception.Message)" -ForegroundColor DarkYellow
+        }
+        $state = [pscustomobject]@{ Version=1; Created=(Get-Date).ToString('o'); Registry=$registry; Services=$services; Tasks=$tasks }
+        $json = $state | ConvertTo-Json -Depth 8
+        $tmp = $StateFile + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+        try {
+            [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($true)))
+            if (Test-Path -LiteralPath $StateFile) { [System.IO.File]::Replace($tmp, $StateFile, $null) }
+            else { [System.IO.File]::Move($tmp, $StateFile) }
+        } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }
+        return $true
+    }
+    catch {
+        Write-Host "    [错误] 无法保存原始配置，已中止修改以避免无法恢复：$($_.Exception.Message)" -ForegroundColor Red
+        return $false
+    }
+}
+
+function Restore-OriginalState {
+    if (-not (Test-Path -LiteralPath $StateFile)) {
+        Write-Host '    [警告] 没有找到本工具的原始状态备份。仅清除本工具的策略值，不擅自修改服务和计划任务。' -ForegroundColor Yellow
+        $ok = $true
+        if (-not (Remove-RegValue $WU 'SetDisableUXWUAccess')) { $ok=$false }
+        foreach ($name in @('NoAUShutdownOption','AutoInstallMinorUpdates','NoAutoUpdate')) {
+            if (-not (Remove-RegValue $WUAU $name)) { $ok=$false }
+        }
+        Remove-EmptyKey $WUAU; Remove-EmptyKey $WU
+        return $ok
+    }
+    try {
+        $state = Get-Content -LiteralPath $StateFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ($state.Version -ne 1) { throw '不支持的状态备份版本。' }
+        $ok = $true
+        foreach ($item in @($state.Registry)) {
+            try {
+                if ($item.Exists) {
+                    if (-not (Test-Path -LiteralPath $item.Path)) { New-Item -Path $item.Path -Force -ErrorAction Stop | Out-Null }
+                    New-ItemProperty -LiteralPath $item.Path -Name $item.Name -Value $item.Value -PropertyType $item.Kind -Force -ErrorAction Stop | Out-Null
+                } else {
+                    if (-not (Remove-RegValue $item.Path $item.Name)) { $ok=$false }
+                }
+            } catch { Write-Host "    [提示] 恢复注册表 $($item.Path)\$($item.Name) 失败：$($_.Exception.Message)" -ForegroundColor DarkYellow; $ok=$false }
+        }
+        foreach ($item in @($state.Services)) {
+            try {
+                $start = switch ($item.StartType) { 'Automatic' {'Automatic'} 'Manual' {'Manual'} 'Disabled' {'Disabled'} default {$null} }
+                if ($null -ne $start) { Set-Service -Name $item.Name -StartupType $start -ErrorAction Stop }
+                if ($item.Status -eq 'Running') { Start-Service -Name $item.Name -ErrorAction Stop }
+                elseif ($item.Status -eq 'Stopped') { Stop-Service -Name $item.Name -Force -ErrorAction Stop }
+            } catch { Write-Host "    [提示] 恢复服务 $($item.Name) 失败：$($_.Exception.Message)" -ForegroundColor DarkYellow; $ok=$false }
+        }
+        foreach ($item in @($state.Tasks)) {
+            try {
+                $task = Get-ScheduledTask -TaskName $item.TaskName -TaskPath $item.TaskPath -ErrorAction Stop
+                if ($item.Enabled) { Enable-ScheduledTask -InputObject $task -ErrorAction Stop | Out-Null }
+                else { Disable-ScheduledTask -InputObject $task -ErrorAction Stop | Out-Null }
+            } catch { Write-Host "    [提示] 恢复计划任务 $($item.TaskPath)$($item.TaskName) 失败：$($_.Exception.Message)" -ForegroundColor DarkYellow; $ok=$false }
+        }
+        if ($ok) {
+            Remove-Item -LiteralPath $StateFile -Force -ErrorAction Stop
+            Remove-EmptyKey $WUAU; Remove-EmptyKey $WU
+            Write-Host '    已按操作前备份恢复注册表、服务和计划任务状态。' -ForegroundColor Green
+        } else {
+            Write-Host '    [警告] 部分项目恢复失败，备份文件已保留；修复权限后可再次执行恢复。' -ForegroundColor Yellow
+        }
+        return $ok
+    }
+    catch {
+        Write-Host "    [错误] 读取或恢复状态备份失败：$($_.Exception.Message)" -ForegroundColor Red
+        return $false
+    }
+}
+
 # ---------------- 核心动作 ----------------
 
 function Invoke-DisableCore {
+    if (-not (Save-OriginalState)) { return $false }
     $ok = $true
     Write-Host ''
-    Write-Host '  [1/3] 屏蔽“所有 Windows 更新功能”的访问权限 ...' -ForegroundColor Gray
+    Write-Host '  [1/3] 限制“所有 Windows 更新功能”的访问入口 ...' -ForegroundColor Gray
     if (-not (Set-RegDword $WU   'SetDisableUXWUAccess'    1)) { $ok = $false }
 
     Write-Host '  [2/3] 隐藏“安装更新并关机”选项 ...' -ForegroundColor Gray
     if (-not (Set-RegDword $WUAU 'NoAUShutdownOption'      1)) { $ok = $false }
 
-    Write-Host '  [3/3] 禁止自动更新立即安装 ...' -ForegroundColor Gray
+    Write-Host '  [3/3] 设置自动更新立即安装策略 ...' -ForegroundColor Gray
+    Write-Host '    注意：此模式主要限制更新入口和部分安装选项，不保证停止后台自动更新。' -ForegroundColor Yellow
     if (-not (Set-RegDword $WUAU 'AutoInstallMinorUpdates' 0)) { $ok = $false }
 
     # 仅在服务未禁用时尝试重启，让策略尽快重新加载
@@ -205,6 +324,7 @@ function Invoke-DisableCore {
 
 function Invoke-DisablePro {
     $ok = Invoke-DisableCore
+    if (-not $ok) { return $false }
 
     Write-Host '  [加强 1/3] 关闭自动更新策略 (NoAutoUpdate = 1) ...' -ForegroundColor Gray
     if (-not (Set-RegDword $WUAU 'NoAutoUpdate' 1)) { $ok = $false }
@@ -223,11 +343,14 @@ function Invoke-DisablePro {
 
     # WaaSMedicSvc 受系统保护，普通管理员可能无权修改，失败时友好提示不强改权限
     if (-not (Set-RegDword $WAAS 'Start' 4)) {
-        Write-Host '    [说明] WaaSMedicSvc 受系统保护，已跳过（不影响组策略三项与安全恢复）。' -ForegroundColor DarkGray
+        Write-Host '    [说明] WaaSMedicSvc 受系统保护或无法修改，已跳过此项。' -ForegroundColor DarkGray
+        $ok = $false
     }
 
     Write-Host '  [加强 3/3] 禁用 UpdateOrchestrator 计划任务 ...' -ForegroundColor Gray
-    $tasks = @(Get-ScheduledTask -TaskPath $TASKPATH -ErrorAction SilentlyContinue)
+    $tasks = @()
+    try { $tasks = @(Get-ScheduledTask -TaskPath $TASKPATH -ErrorAction Stop) }
+    catch { Write-Host "    [提示] 无法枚举 UpdateOrchestrator 任务：$($_.Exception.Message)" -ForegroundColor DarkYellow; $ok = $false }
     $disabledCount = 0
     foreach ($t in $tasks) {
         try {
@@ -235,7 +358,8 @@ function Invoke-DisablePro {
             $disabledCount++
         }
         catch {
-            # 个别任务可能受 SYSTEM 保护
+            Write-Host "    [提示] 禁用任务 $($t.TaskPath)$($t.TaskName) 失败：$($_.Exception.Message)" -ForegroundColor DarkYellow
+            $ok = $false
         }
     }
     Write-Host "    已处理任务：$disabledCount / $($tasks.Count)" -ForegroundColor DarkGray
@@ -244,60 +368,9 @@ function Invoke-DisablePro {
 }
 
 function Invoke-Restore {
-    $ok = $true
     Write-Host ''
-    Write-Host '  [1/3] 清除“访问权限”限制 ...' -ForegroundColor Gray
-    if (-not (Remove-RegValue $WU   'SetDisableUXWUAccess'))    { $ok = $false }
-
-    Write-Host '  [2/3] 清除“更新并关机”限制 ...' -ForegroundColor Gray
-    if (-not (Remove-RegValue $WUAU 'NoAUShutdownOption'))      { $ok = $false }
-
-    Write-Host '  [3/3] 清除“立即安装”限制 ...' -ForegroundColor Gray
-    if (-not (Remove-RegValue $WUAU 'AutoInstallMinorUpdates')) { $ok = $false }
-
-    # 同步清理加强项
-    Remove-RegValue $WUAU 'NoAutoUpdate' | Out-Null
-
-    Write-Host '  [恢复] 还原 Windows 更新相关服务 ...' -ForegroundColor Gray
-    try {
-        Set-Service -Name 'wuauserv' -StartupType Manual -ErrorAction Stop
-    }
-    catch {
-        Write-Host "    [提示] 还原 wuauserv 启动类型失败：$($_.Exception.Message)" -ForegroundColor DarkYellow
-        $ok = $false
-    }
-    try {
-        Set-Service -Name 'UsoSvc' -StartupType Automatic -ErrorAction Stop
-    }
-    catch {
-        Write-Host "    [提示] 还原 UsoSvc 启动类型失败：$($_.Exception.Message)" -ForegroundColor DarkYellow
-        $ok = $false
-    }
-    $waasStart = Get-RegDword $WAAS 'Start'
-    if ($waasStart -ne 3 -and $null -ne $waasStart) {
-        Set-RegDword $WAAS 'Start' 3 | Out-Null
-    }
-
-    Write-Host '  [恢复] 重新启用 UpdateOrchestrator 计划任务 ...' -ForegroundColor Gray
-    $tasks = @(Get-ScheduledTask -TaskPath $TASKPATH -ErrorAction SilentlyContinue)
-    $enabledCount = 0
-    foreach ($t in $tasks) {
-        try {
-            Enable-ScheduledTask -InputObject $t -ErrorAction Stop | Out-Null
-            $enabledCount++
-        }
-        catch {
-            # 个别受保护任务跳过
-        }
-    }
-    Write-Host "    已启用任务：$enabledCount / $($tasks.Count)" -ForegroundColor DarkGray
-
-    # 仅在完全为空时清理空键（不影响其他组策略）
-    Remove-EmptyKey $WUAU
-    Remove-EmptyKey $WU
-
-    Start-Service -Name 'wuauserv' -ErrorAction SilentlyContinue
-    return $ok
+    Write-Host '  正在恢复操作前的 Windows 更新配置 ...' -ForegroundColor Gray
+    return (Restore-OriginalState)
 }
 
 function Show-Status {
@@ -328,6 +401,14 @@ function Show-Status {
     Write-Host '  --------------------------------------------' -ForegroundColor Cyan
 }
 
+# 命令行模式互斥校验，避免同时传入多个操作参数时静默执行错误分支
+$modeCount = 0
+foreach ($flag in @([bool]$Disable,[bool]$DisablePro,[bool]$Restore,[bool]$Status)) { if ($flag) { $modeCount++ } }
+if ($modeCount -gt 1) {
+    Write-Host '错误：-Disable、-DisablePro、-Restore、-Status 只能指定一个。' -ForegroundColor Red
+    exit 2
+}
+
 # ---------------- 自动提权 ----------------
 
 if (-not (Test-IsAdmin)) {
@@ -350,32 +431,35 @@ if (-not (Test-IsAdmin)) {
     }
 }
 
-$Host.UI.RawUI.WindowTitle = 'Windows 更新一键开关 v2.0'
+$Host.UI.RawUI.WindowTitle = 'Windows 更新一键开关 v2.1'
 
 # ---------------- 命令行参数直通 ----------------
 
 if ($Disable) {
     $ok = Invoke-DisableCore
     Show-Status
-    $msg = if ($ok) { '已禁用 Windows 更新（组策略三项）' } else { '已执行禁用操作（部分项出现提示，请查看上方输出）' }
-    Write-Host "`n  完成：$msg。" -ForegroundColor Green
-    Prompt-Restart -ActionLabel $msg
+    $msg = if ($ok) { '已限制 Windows 更新入口（组策略三项；不等同于停止后台更新）' } else { '操作未完全成功（请查看上方错误提示）' }
+    Write-Host "`n  完成：$msg。" -ForegroundColor $(if ($ok) { 'Green' } else { 'Yellow' })
+    if ($ok) { Prompt-Restart -ActionLabel $msg }
+    if (-not $ok) { exit 1 }
     exit 0
 }
 if ($DisablePro) {
     $ok = Invoke-DisablePro
     Show-Status
-    $msg = if ($ok) { '已禁用 Windows 更新（加强版）' } else { '已执行加强版禁用（部分受保护项已跳过，请查看上方输出）' }
-    Write-Host "`n  完成：$msg。" -ForegroundColor Green
-    Prompt-Restart -ActionLabel $msg
+    $msg = if ($ok) { '已应用 Windows 更新加强限制（系统可能在维护后恢复部分组件）' } else { '加强限制未完全成功（请查看上方错误提示）' }
+    Write-Host "`n  完成：$msg。" -ForegroundColor $(if ($ok) { 'Green' } else { 'Yellow' })
+    if ($ok) { Prompt-Restart -ActionLabel $msg }
+    if (-not $ok) { exit 1 }
     exit 0
 }
 if ($Restore) {
     $ok = Invoke-Restore
     Show-Status
-    $msg = if ($ok) { '已恢复 Windows 更新至系统默认' } else { '已执行恢复操作（部分项出现提示，请查看上方输出）' }
-    Write-Host "`n  完成：$msg。" -ForegroundColor Green
-    Prompt-Restart -ActionLabel $msg
+    $msg = if ($ok) { '已恢复 Windows 更新至操作前状态' } else { '恢复未完全成功（备份已保留，请查看上方错误提示）' }
+    Write-Host "`n  完成：$msg。" -ForegroundColor $(if ($ok) { 'Green' } else { 'Yellow' })
+    if ($ok) { Prompt-Restart -ActionLabel $msg }
+    if (-not $ok) { exit 1 }
     exit 0
 }
 if ($Status) {
@@ -389,13 +473,13 @@ while ($true) {
     Clear-Host
     Write-Host ''
     Write-Host '  +----------------------------------------------+' -ForegroundColor Cyan
-    Write-Host '  |         Windows 更新一键开关  v2.0           |' -ForegroundColor Cyan
+    Write-Host '  |         Windows 更新一键开关  v2.1           |' -ForegroundColor Cyan
     Write-Host '  |   仅修改官方组策略注册表 · 可随时安全恢复    |' -ForegroundColor Cyan
     Write-Host '  +----------------------------------------------+' -ForegroundColor Cyan
     Write-Host ''
-    Write-Host '    1. 禁用 Windows 更新（组策略三项，对应视频做法）' -ForegroundColor White
-    Write-Host '    2. 禁用 Windows 更新（加强版：连服务、计划任务一起关）' -ForegroundColor White
-    Write-Host '    3. 恢复 Windows 更新（恢复默认，可随时重新开启）' -ForegroundColor White
+    Write-Host '    1. 限制更新入口（组策略三项；不保证停止后台更新）' -ForegroundColor White
+    Write-Host '    2. 加强限制（策略 + 服务 + 计划任务）' -ForegroundColor White
+    Write-Host '    3. 恢复更新（还原到操作前状态）' -ForegroundColor White
     Write-Host '    4. 查看当前状态' -ForegroundColor White
     Write-Host '    5. 退出' -ForegroundColor White
     Write-Host ''
@@ -407,25 +491,25 @@ while ($true) {
         '1' {
             $ok = Invoke-DisableCore
             Show-Status
-            $msg = if ($ok) { '已禁用 Windows 更新（组策略三项）' } else { '已执行禁用操作（部分项有提示）' }
-            Write-Host "`n  $msg。" -ForegroundColor Green
-            Prompt-Restart -ActionLabel $msg
+            $msg = if ($ok) { '已限制 Windows 更新入口（组策略三项；不等同于停止后台更新）' } else { '已执行禁用操作（部分项有提示）' }
+            Write-Host "`n  $msg。" -ForegroundColor $(if ($ok) { 'Green' } else { 'Yellow' })
+            if ($ok) { Prompt-Restart -ActionLabel $msg }
             Read-Host '  按回车返回菜单'
         }
         '2' {
             $ok = Invoke-DisablePro
             Show-Status
-            $msg = if ($ok) { '已禁用 Windows 更新（加强版）' } else { '已执行加强版禁用（部分受保护项已跳过）' }
-            Write-Host "`n  $msg。" -ForegroundColor Green
-            Prompt-Restart -ActionLabel $msg
+            $msg = if ($ok) { '已应用 Windows 更新加强限制（系统可能在维护后恢复部分组件）' } else { '加强限制未完全成功（请查看上方提示）' }
+            Write-Host "`n  $msg。" -ForegroundColor $(if ($ok) { 'Green' } else { 'Yellow' })
+            if ($ok) { Prompt-Restart -ActionLabel $msg }
             Read-Host '  按回车返回菜单'
         }
         '3' {
             $ok = Invoke-Restore
             Show-Status
-            $msg = if ($ok) { '已恢复 Windows 更新至系统默认' } else { '已执行恢复操作（部分项有提示）' }
-            Write-Host "`n  $msg。" -ForegroundColor Green
-            Prompt-Restart -ActionLabel $msg
+            $msg = if ($ok) { '已恢复 Windows 更新至操作前状态' } else { '恢复未完全成功（备份已保留）' }
+            Write-Host "`n  $msg。" -ForegroundColor $(if ($ok) { 'Green' } else { 'Yellow' })
+            if ($ok) { Prompt-Restart -ActionLabel $msg }
             Read-Host '  按回车返回菜单'
         }
         '4' {

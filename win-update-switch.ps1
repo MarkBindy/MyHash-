@@ -1,5 +1,5 @@
 <#
-    Windows 更新一键开关 v2.1
+    Windows 更新一键开关 v2.3
     ============================================================
     完全对应组策略 gpedit.msc 三步操作，直接读写官方策略注册表：
     不删系统文件、不改 TrustedInstaller 权限、不用第三方工具，
@@ -184,8 +184,51 @@ function Prompt-Restart {
 $StateDir  = Join-Path $env:ProgramData 'WindowsUpdateSwitch'
 $StateFile = Join-Path $StateDir 'original-state.json'
 
+function Get-RegistryValueSnapshot {
+    param([string]$Path, [string]$Name)
+    $sub = $Path -replace '^HKLM:\\',''
+    $base = $null
+    try {
+        $base = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($sub, $false)
+        if ($null -eq $base -or $base.GetValueNames() -notcontains $Name) {
+            return [pscustomobject]@{ Path=$Path; Name=$Name; Exists=$false; Kind=$null; Value=$null }
+        }
+        return [pscustomobject]@{
+            Path=$Path; Name=$Name; Exists=$true
+            Kind=[string]$base.GetValueKind($Name)
+            Value=$base.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        }
+    }
+    finally { if ($null -ne $base) { $base.Dispose() } }
+}
+
+function Test-RegistrySnapshot {
+    param($Expected)
+    $actual = Get-RegistryValueSnapshot -Path $Expected.Path -Name $Expected.Name
+    if ([bool]$actual.Exists -ne [bool]$Expected.Exists) { return $false }
+    if (-not $Expected.Exists) { return $true }
+    if ([string]$actual.Kind -ne [string]$Expected.Kind) { return $false }
+    return ((ConvertTo-Json -InputObject $actual.Value -Compress -Depth 6) -ceq
+            (ConvertTo-Json -InputObject $Expected.Value -Compress -Depth 6))
+}
+
 function Save-OriginalState {
-    if (Test-Path -LiteralPath $StateFile) { return $true }
+    # 已有备份必须保留，绝不覆盖第一次操作前的基准状态。
+    if (Test-Path -LiteralPath $StateFile) {
+        try {
+            $existing = Get-Content -LiteralPath $StateFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            if ($existing.Version -notin @(1,2)) { throw '已有备份版本不受支持。' }
+            if (@($existing.Registry).Count -lt 5 -or @($existing.Services).Count -lt 1) { throw '已有备份内容不完整。' }
+            if ($existing.Version -ge 2 -and (-not $existing.BackupComplete -or @($existing.Registry).Count -ne 5 -or @($existing.Services).Count -ne 2 -or @($existing.Tasks).Count -ne [int]$existing.TaskCount)) { throw '已有备份未通过完整性标记或项目数量核验。' }
+            Write-Host '    已检测到原始状态备份，将继续使用首次操作前的基准状态。' -ForegroundColor DarkGray
+            return $true
+        }
+        catch {
+            Write-Host "    [错误] 已存在的状态备份无法验证，拒绝继续修改：$($_.Exception.Message)" -ForegroundColor Red
+            return $false
+        }
+    }
+
     try {
         New-Item -ItemType Directory -Path $StateDir -Force -ErrorAction Stop | Out-Null
         $regItems = @(
@@ -197,102 +240,169 @@ function Save-OriginalState {
         )
         $registry = @()
         foreach ($entry in $regItems) {
-            $base = $null
-            try {
-                $sub = $entry.Path -replace '^HKLM:\\',''
-                $base = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($sub, $false)
-                $exists = ($null -ne $base -and $base.GetValueNames() -contains $entry.Name)
-                $kind = $null; $value = $null
-                if ($exists) {
-                    $kind = [string]$base.GetValueKind($entry.Name)
-                    $value = $base.GetValue($entry.Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-                }
-                $registry += [pscustomobject]@{ Path=$entry.Path; Name=$entry.Name; Exists=$exists; Kind=$kind; Value=$value }
-            }
-            finally { if ($null -ne $base) { $base.Dispose() } }
+            $registry += Get-RegistryValueSnapshot -Path $entry.Path -Name $entry.Name
         }
+        if ($registry.Count -ne $regItems.Count) { throw '注册表备份项目数量不完整。' }
+
         $services = @()
         foreach ($name in @('wuauserv','UsoSvc')) {
             $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
             if ($null -ne $svc) {
-                $services += [pscustomobject]@{ Name=$name; StartType=[string]$svc.StartType; Status=[string]$svc.Status }
+                $services += [pscustomobject]@{ Name=$name; Exists=$true; StartType=[string]$svc.StartType; Status=[string]$svc.Status }
+            } else {
+                # 不存在也明确记录，避免把“读取失败”误当作不存在。
+                $services += [pscustomobject]@{ Name=$name; Exists=$false; StartType=$null; Status=$null }
             }
         }
+        if ($services.Count -ne 2) { throw '服务备份项目数量不完整。' }
+
+        # 计划任务枚举失败必须中止；不能用空数组伪装成成功备份。
+        $taskList = @(Get-ScheduledTask -TaskPath $TASKPATH -ErrorAction Stop)
         $tasks = @()
-        try {
-            foreach ($task in @(Get-ScheduledTask -TaskPath $TASKPATH -ErrorAction Stop)) {
-                $tasks += [pscustomobject]@{ TaskPath=$task.TaskPath; TaskName=$task.TaskName; Enabled=[bool]$task.Settings.Enabled }
+        foreach ($task in $taskList) {
+            if ($null -eq $task.Settings) { throw "无法读取计划任务设置：$($task.TaskPath)$($task.TaskName)" }
+            $tasks += [pscustomobject]@{
+                TaskPath=[string]$task.TaskPath
+                TaskName=[string]$task.TaskName
+                Enabled=[bool]$task.Settings.Enabled
             }
-        } catch {
-            Write-Host "    [提示] 无法读取计划任务状态；本次不会更改无法备份的任务：$($_.Exception.Message)" -ForegroundColor DarkYellow
         }
-        $state = [pscustomobject]@{ Version=1; Created=(Get-Date).ToString('o'); Registry=$registry; Services=$services; Tasks=$tasks }
-        $json = $state | ConvertTo-Json -Depth 8
+
+        $state = [pscustomobject]@{
+            Version=2; BackupComplete=$true; Created=(Get-Date).ToString('o')
+            Registry=$registry; Services=$services; Tasks=$tasks
+            RegistryCount=$registry.Count; ServiceCount=$services.Count; TaskCount=$tasks.Count
+        }
+        $json = $state | ConvertTo-Json -Depth 10
         $tmp = $StateFile + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
         try {
             [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($true)))
-            if (Test-Path -LiteralPath $StateFile) { [System.IO.File]::Replace($tmp, $StateFile, $null) }
-            else { [System.IO.File]::Move($tmp, $StateFile) }
-        } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }
+            # 写入后重新读取并核对结构，验证成功才正式落盘。
+            $check = Get-Content -LiteralPath $tmp -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            if ($check.Version -ne 2 -or -not $check.BackupComplete -or
+                @($check.Registry).Count -ne $regItems.Count -or
+                @($check.Services).Count -ne 2 -or
+                @($check.Tasks).Count -ne $tasks.Count) {
+                throw '备份文件写入后的完整性检查失败。'
+            }
+            [System.IO.File]::Move($tmp, $StateFile)
+        }
+        finally {
+            if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+        }
+        Write-Host "    原始状态备份完成：注册表 $($registry.Count) 项、服务 $($services.Count) 项、计划任务 $($tasks.Count) 项。" -ForegroundColor DarkGray
         return $true
     }
     catch {
-        Write-Host "    [错误] 无法保存原始配置，已中止修改以避免无法恢复：$($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "    [错误] 原始状态未能完整备份，已中止所有修改：$($_.Exception.Message)" -ForegroundColor Red
         return $false
     }
 }
 
 function Restore-OriginalState {
     if (-not (Test-Path -LiteralPath $StateFile)) {
-        Write-Host '    [警告] 没有找到本工具的原始状态备份。仅清除本工具的策略值，不擅自修改服务和计划任务。' -ForegroundColor Yellow
-        $ok = $true
-        if (-not (Remove-RegValue $WU 'SetDisableUXWUAccess')) { $ok=$false }
-        foreach ($name in @('NoAUShutdownOption','AutoInstallMinorUpdates','NoAutoUpdate')) {
-            if (-not (Remove-RegValue $WUAU $name)) { $ok=$false }
-        }
-        Remove-EmptyKey $WUAU; Remove-EmptyKey $WU
-        return $ok
+        Write-Host '    [错误] 找不到原始状态备份。为避免破坏用户原有配置，已拒绝自动清除策略或修改服务/计划任务。' -ForegroundColor Red
+        return $false
     }
+
     try {
         $state = Get-Content -LiteralPath $StateFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-        if ($state.Version -ne 1) { throw '不支持的状态备份版本。' }
-        $ok = $true
+        if ($state.Version -notin @(1,2)) { throw '不支持的状态备份版本。' }
+        if (@($state.Registry).Count -lt 5 -or @($state.Services).Count -lt 1) { throw '备份文件结构不完整。' }
+        if ($state.Version -ge 2) {
+            if (-not $state.BackupComplete -or
+                @($state.Registry).Count -ne 5 -or @($state.Services).Count -ne 2 -or
+                @($state.Registry).Count -ne [int]$state.RegistryCount -or
+                @($state.Services).Count -ne [int]$state.ServiceCount -or
+                @($state.Tasks).Count -ne [int]$state.TaskCount) {
+                throw '备份完整性检查失败；文件已保留，未执行恢复。'
+            }
+        } else {
+            Write-Host '    [提示] 正在兼容旧版 v1 备份；旧版未记录任务枚举完整性，恢复后将逐项核验已记录项目。' -ForegroundColor Yellow
+        }
+
+        $failed = 0
         foreach ($item in @($state.Registry)) {
             try {
                 if ($item.Exists) {
                     if (-not (Test-Path -LiteralPath $item.Path)) { New-Item -Path $item.Path -Force -ErrorAction Stop | Out-Null }
-                    New-ItemProperty -LiteralPath $item.Path -Name $item.Name -Value $item.Value -PropertyType $item.Kind -Force -ErrorAction Stop | Out-Null
+                    New-ItemProperty -LiteralPath $item.Path -Name $item.Name -Value $item.Value -PropertyType ([string]$item.Kind) -Force -ErrorAction Stop | Out-Null
                 } else {
-                    if (-not (Remove-RegValue $item.Path $item.Name)) { $ok=$false }
+                    if (-not (Remove-RegValue $item.Path $item.Name)) { throw '删除原本不存在的值失败。' }
                 }
-            } catch { Write-Host "    [提示] 恢复注册表 $($item.Path)\$($item.Name) 失败：$($_.Exception.Message)" -ForegroundColor DarkYellow; $ok=$false }
+            } catch {
+                $failed++
+                Write-Host "    [失败] 恢复注册表 $($item.Path)\$($item.Name)：$($_.Exception.Message)" -ForegroundColor Red
+            }
+        }
+
+        foreach ($item in @($state.Services)) {
+            if ($item.PSObject.Properties.Name -contains 'Exists' -and -not $item.Exists) { continue }
+            try {
+                $svc = Get-Service -Name $item.Name -ErrorAction Stop
+                $start = switch ([string]$item.StartType) {
+                    'Automatic' {'Automatic'} 'Manual' {'Manual'} 'Disabled' {'Disabled'}
+                    'Boot' {'Boot'} 'System' {'System'} default {$null}
+                }
+                if ($null -eq $start) { throw "不支持的服务启动类型：$($item.StartType)" }
+                Set-Service -Name $item.Name -StartupType $start -ErrorAction Stop
+                if ($item.Status -eq 'Running') {
+                    if ($svc.Status -ne 'Running') { Start-Service -Name $item.Name -ErrorAction Stop }
+                } elseif ($item.Status -eq 'Stopped') {
+                    if ($svc.Status -ne 'Stopped') { Stop-Service -Name $item.Name -Force -ErrorAction Stop }
+                } else { throw "不支持的服务运行状态：$($item.Status)" }
+            } catch {
+                $failed++
+                Write-Host "    [失败] 恢复服务 $($item.Name)：$($_.Exception.Message)" -ForegroundColor Red
+            }
+        }
+
+        foreach ($item in @($state.Tasks)) {
+            try {
+                $task = Get-ScheduledTask -TaskName $item.TaskName -TaskPath $item.TaskPath -ErrorAction Stop
+                if ([bool]$task.Settings.Enabled -ne [bool]$item.Enabled) {
+                    if ($item.Enabled) { Enable-ScheduledTask -InputObject $task -ErrorAction Stop | Out-Null }
+                    else { Disable-ScheduledTask -InputObject $task -ErrorAction Stop | Out-Null }
+                }
+            } catch {
+                $failed++
+                Write-Host "    [失败] 恢复计划任务 $($item.TaskPath)$($item.TaskName)：$($_.Exception.Message)" -ForegroundColor Red
+            }
+        }
+
+        # 第二阶段：重新读取系统实际状态，逐项与备份对照。
+        foreach ($item in @($state.Registry)) {
+            try { if (-not (Test-RegistrySnapshot $item)) { throw '实际值与备份不一致。' } }
+            catch { $failed++; Write-Host "    [核验失败] 注册表 $($item.Path)\$($item.Name)：$($_.Exception.Message)" -ForegroundColor Red }
         }
         foreach ($item in @($state.Services)) {
+            if ($item.PSObject.Properties.Name -contains 'Exists' -and -not $item.Exists) { continue }
             try {
-                $start = switch ($item.StartType) { 'Automatic' {'Automatic'} 'Manual' {'Manual'} 'Disabled' {'Disabled'} default {$null} }
-                if ($null -ne $start) { Set-Service -Name $item.Name -StartupType $start -ErrorAction Stop }
-                if ($item.Status -eq 'Running') { Start-Service -Name $item.Name -ErrorAction Stop }
-                elseif ($item.Status -eq 'Stopped') { Stop-Service -Name $item.Name -Force -ErrorAction Stop }
-            } catch { Write-Host "    [提示] 恢复服务 $($item.Name) 失败：$($_.Exception.Message)" -ForegroundColor DarkYellow; $ok=$false }
+                $svc = Get-Service -Name $item.Name -ErrorAction Stop
+                if ([string]$svc.StartType -ne [string]$item.StartType -or [string]$svc.Status -ne [string]$item.Status) {
+                    throw "期望 $($item.StartType)/$($item.Status)，实际 $($svc.StartType)/$($svc.Status)"
+                }
+            } catch { $failed++; Write-Host "    [核验失败] 服务 $($item.Name)：$($_.Exception.Message)" -ForegroundColor Red }
         }
         foreach ($item in @($state.Tasks)) {
             try {
                 $task = Get-ScheduledTask -TaskName $item.TaskName -TaskPath $item.TaskPath -ErrorAction Stop
-                if ($item.Enabled) { Enable-ScheduledTask -InputObject $task -ErrorAction Stop | Out-Null }
-                else { Disable-ScheduledTask -InputObject $task -ErrorAction Stop | Out-Null }
-            } catch { Write-Host "    [提示] 恢复计划任务 $($item.TaskPath)$($item.TaskName) 失败：$($_.Exception.Message)" -ForegroundColor DarkYellow; $ok=$false }
+                if ([bool]$task.Settings.Enabled -ne [bool]$item.Enabled) { throw "期望 Enabled=$($item.Enabled)，实际 Enabled=$($task.Settings.Enabled)" }
+            } catch { $failed++; Write-Host "    [核验失败] 计划任务 $($item.TaskPath)$($item.TaskName)：$($_.Exception.Message)" -ForegroundColor Red }
         }
-        if ($ok) {
+
+        if ($failed -eq 0) {
             Remove-Item -LiteralPath $StateFile -Force -ErrorAction Stop
             Remove-EmptyKey $WUAU; Remove-EmptyKey $WU
-            Write-Host '    已按操作前备份恢复注册表、服务和计划任务状态。' -ForegroundColor Green
-        } else {
-            Write-Host '    [警告] 部分项目恢复失败，备份文件已保留；修复权限后可再次执行恢复。' -ForegroundColor Yellow
+            Write-Host '    [成功] 所有已备份项目均已恢复并通过逐项核验；原始备份已安全清理。' -ForegroundColor Green
+            return $true
         }
-        return $ok
+
+        Write-Host "    [警告] 共 $failed 项恢复或核验失败。原始备份已保留，可修复权限/系统状态后再次执行恢复。" -ForegroundColor Yellow
+        return $false
     }
     catch {
-        Write-Host "    [错误] 读取或恢复状态备份失败：$($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "    [错误] 读取或验证状态备份失败：$($_.Exception.Message)" -ForegroundColor Red
         return $false
     }
 }
@@ -322,47 +432,121 @@ function Invoke-DisableCore {
     return $ok
 }
 
+function Test-IsAccessDeniedError {
+    param($ErrorRecord)
+    $message = [string]$ErrorRecord.Exception.Message
+    $typeName = [string]$ErrorRecord.Exception.GetType().FullName
+    return (
+        $typeName -match 'UnauthorizedAccessException|SecurityException' -or
+        $message -match '(?i)access is denied|拒绝访问|0x80070005|access denied'
+    )
+}
+
 function Invoke-DisablePro {
+    # 先确保原始状态备份成功；Invoke-DisableCore 会在任何更改前完成此检查。
     $ok = Invoke-DisableCore
-    if (-not $ok) { return $false }
+    if (-not $ok) {
+        $script:DisableProMessage = '加强限制未执行完整：基础策略设置失败；原始备份已保留。'
+        return $false
+    }
 
     Write-Host '  [加强 1/3] 关闭自动更新策略 (NoAutoUpdate = 1) ...' -ForegroundColor Gray
     if (-not (Set-RegDword $WUAU 'NoAutoUpdate' 1)) { $ok = $false }
 
     Write-Host '  [加强 2/3] 停用 Windows 更新相关服务 ...' -ForegroundColor Gray
-    foreach ($svc in @('wuauserv', 'UsoSvc')) {
+    foreach ($svcName in @('wuauserv', 'UsoSvc')) {
         try {
-            Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue
-            Set-Service  -Name $svc -StartupType Disabled -ErrorAction Stop
+            $svc = Get-Service -Name $svcName -ErrorAction Stop
+            if ($svc.Status -ne 'Stopped') {
+                Stop-Service -Name $svcName -Force -ErrorAction Stop
+                $svc = Get-Service -Name $svcName -ErrorAction Stop
+            }
+            if ([string]$svc.StartType -ne 'Disabled') {
+                Set-Service -Name $svcName -StartupType Disabled -ErrorAction Stop
+            }
+            $check = Get-Service -Name $svcName -ErrorAction Stop
+            if ([string]$check.StartType -ne 'Disabled' -or [string]$check.Status -ne 'Stopped') {
+                throw "服务状态核验失败：$($check.StartType) / $($check.Status)"
+            }
+            Write-Host "    [成功] $svcName 已停止并设置为 Disabled。" -ForegroundColor DarkGray
         }
         catch {
-            Write-Host "    [提示] 服务 $svc 设置为禁用失败：$($_.Exception.Message)" -ForegroundColor DarkYellow
+            Write-Host "    [失败] 服务 $svcName 未能安全禁用：$($_.Exception.Message)" -ForegroundColor Red
             $ok = $false
         }
     }
 
-    # WaaSMedicSvc 受系统保护，普通管理员可能无权修改，失败时友好提示不强改权限
-    if (-not (Set-RegDword $WAAS 'Start' 4)) {
-        Write-Host '    [说明] WaaSMedicSvc 受系统保护或无法修改，已跳过此项。' -ForegroundColor DarkGray
-        $ok = $false
-    }
+    # 安全策略：不再修改 WaaSMedicSvc 的 Start 注册表值。
+    # 该服务由 Windows 自我修复机制保护，强制禁用可能损害更新修复能力。
+    Write-Host '    [安全跳过] WaaSMedicSvc 保持原样，不修改其受保护的启动配置。' -ForegroundColor DarkGray
 
-    Write-Host '  [加强 3/3] 禁用 UpdateOrchestrator 计划任务 ...' -ForegroundColor Gray
+    Write-Host '  [加强 3/3] 尝试禁用可由管理员正常管理的 UpdateOrchestrator 计划任务 ...' -ForegroundColor Gray
     $tasks = @()
-    try { $tasks = @(Get-ScheduledTask -TaskPath $TASKPATH -ErrorAction Stop) }
-    catch { Write-Host "    [提示] 无法枚举 UpdateOrchestrator 任务：$($_.Exception.Message)" -ForegroundColor DarkYellow; $ok = $false }
+    $taskEnumerationFailed = $false
+    try {
+        $tasks = @(Get-ScheduledTask -TaskPath $TASKPATH -ErrorAction Stop)
+    }
+    catch {
+        $taskEnumerationFailed = $true
+        Write-Host "    [跳过] 无法完整枚举 UpdateOrchestrator 任务，本轮不修改任何计划任务：$($_.Exception.Message)" -ForegroundColor Yellow
+    }
+
     $disabledCount = 0
-    foreach ($t in $tasks) {
-        try {
-            Disable-ScheduledTask -InputObject $t -ErrorAction Stop | Out-Null
-            $disabledCount++
-        }
-        catch {
-            Write-Host "    [提示] 禁用任务 $($t.TaskPath)$($t.TaskName) 失败：$($_.Exception.Message)" -ForegroundColor DarkYellow
-            $ok = $false
+    $alreadyDisabledCount = 0
+    $protectedCount = 0
+    $otherFailedCount = 0
+
+    if (-not $taskEnumerationFailed) {
+        foreach ($taskItem in $tasks) {
+            $taskLabel = "$($taskItem.TaskPath)$($taskItem.TaskName)"
+            try {
+                # 使用 Settings.Enabled 判断启用状态，避免 State 属性误判。
+                if (-not [bool]$taskItem.Settings.Enabled) {
+                    $alreadyDisabledCount++
+                    continue
+                }
+
+                Disable-ScheduledTask -InputObject $taskItem -ErrorAction Stop | Out-Null
+                $verifyTask = Get-ScheduledTask -TaskName $taskItem.TaskName -TaskPath $taskItem.TaskPath -ErrorAction Stop
+                if (-not [bool]$verifyTask.Settings.Enabled) {
+                    $disabledCount++
+                } else {
+                    throw '命令执行后复查仍显示任务处于启用状态。'
+                }
+            }
+            catch {
+                if (Test-IsAccessDeniedError $_) {
+                    $protectedCount++
+                    Write-Host "    [系统保护跳过] $taskLabel：Windows 拒绝访问，未尝试更改权限。" -ForegroundColor DarkYellow
+                } else {
+                    $otherFailedCount++
+                    Write-Host "    [任务失败] $taskLabel：$($_.Exception.Message)" -ForegroundColor DarkYellow
+                }
+            }
         }
     }
-    Write-Host "    已处理任务：$disabledCount / $($tasks.Count)" -ForegroundColor DarkGray
+
+    Write-Host ''
+    Write-Host '    UpdateOrchestrator 处理统计：' -ForegroundColor Gray
+    Write-Host "      本次成功禁用：$disabledCount 项" -ForegroundColor Gray
+    Write-Host "      原本已禁用：$alreadyDisabledCount 项" -ForegroundColor Gray
+    Write-Host "      系统保护跳过：$protectedCount 项" -ForegroundColor Yellow
+    Write-Host "      其他失败：$otherFailedCount 项" -ForegroundColor $(if ($otherFailedCount -gt 0) { 'Yellow' } else { 'Gray' })
+    if ($taskEnumerationFailed) {
+        Write-Host '      任务枚举失败：本轮未修改计划任务。' -ForegroundColor Yellow
+    }
+
+    # 任务是可选的附加限制：受保护任务跳过不影响核心策略结果；
+    # 但服务/策略失败仍返回失败。所有原始任务状态仍保留在备份中供恢复核验。
+    if ($ok) {
+        if ($protectedCount -gt 0 -or $otherFailedCount -gt 0 -or $taskEnumerationFailed) {
+            $script:DisableProMessage = '加强限制核心项目已应用；部分 UpdateOrchestrator 任务因系统权限保护而跳过。原始备份保留，可执行恢复。'
+        } else {
+            $script:DisableProMessage = '加强限制核心项目已应用；计划任务处理完成。原始备份保留，可执行恢复。'
+        }
+    } else {
+        $script:DisableProMessage = '加强限制未完全成功：策略或服务设置失败。原始备份保留，请检查提示后执行恢复。'
+    }
 
     return $ok
 }
@@ -386,7 +570,7 @@ function Show-Status {
     if (-not $s2) { $s2 = '未知' }
 
     $tasks = @(Get-ScheduledTask -TaskPath $TASKPATH -ErrorAction SilentlyContinue)
-    $disabledTasks = @($tasks | Where-Object { $_.State -eq 'Disabled' }).Count
+    $disabledTasks = @($tasks | Where-Object { -not [bool]$_.Settings.Enabled }).Count
 
     Write-Host ''
     Write-Host '  ----------------- 当前状态 -----------------' -ForegroundColor Cyan
@@ -398,6 +582,7 @@ function Show-Status {
     Write-Host ('  服务 UsoSvc          : ' + $s2)
     Write-Host ('  服务 WaaSMedicSvc    : ' + (Format-StartValue $wStart))
     Write-Host ('  UpdateOrchestrator   : ' + "$disabledTasks / $($tasks.Count) 个任务已禁用")
+    if (Test-Path -LiteralPath $StateFile) { Write-Host '  原始状态备份         : 已保留（可执行恢复）' -ForegroundColor Green } else { Write-Host '  原始状态备份         : 当前无待恢复备份' -ForegroundColor DarkGray }
     Write-Host '  --------------------------------------------' -ForegroundColor Cyan
 }
 
@@ -431,7 +616,7 @@ if (-not (Test-IsAdmin)) {
     }
 }
 
-$Host.UI.RawUI.WindowTitle = 'Windows 更新一键开关 v2.1'
+$Host.UI.RawUI.WindowTitle = 'Windows 更新一键开关 v2.3'
 
 # ---------------- 命令行参数直通 ----------------
 
@@ -447,7 +632,7 @@ if ($Disable) {
 if ($DisablePro) {
     $ok = Invoke-DisablePro
     Show-Status
-    $msg = if ($ok) { '已应用 Windows 更新加强限制（系统可能在维护后恢复部分组件）' } else { '加强限制未完全成功（请查看上方错误提示）' }
+    $msg = $script:DisableProMessage
     Write-Host "`n  完成：$msg。" -ForegroundColor $(if ($ok) { 'Green' } else { 'Yellow' })
     if ($ok) { Prompt-Restart -ActionLabel $msg }
     if (-not $ok) { exit 1 }
@@ -473,8 +658,8 @@ while ($true) {
     Clear-Host
     Write-Host ''
     Write-Host '  +----------------------------------------------+' -ForegroundColor Cyan
-    Write-Host '  |         Windows 更新一键开关  v2.1           |' -ForegroundColor Cyan
-    Write-Host '  |   仅修改官方组策略注册表 · 可随时安全恢复    |' -ForegroundColor Cyan
+    Write-Host '  |         Windows 更新一键开关  v2.3           |' -ForegroundColor Cyan
+    Write-Host '  |   仅修改可恢复项目 · 保留原始状态备份    |' -ForegroundColor Cyan
     Write-Host '  +----------------------------------------------+' -ForegroundColor Cyan
     Write-Host ''
     Write-Host '    1. 限制更新入口（组策略三项；不保证停止后台更新）' -ForegroundColor White
@@ -499,7 +684,7 @@ while ($true) {
         '2' {
             $ok = Invoke-DisablePro
             Show-Status
-            $msg = if ($ok) { '已应用 Windows 更新加强限制（系统可能在维护后恢复部分组件）' } else { '加强限制未完全成功（请查看上方提示）' }
+            $msg = $script:DisableProMessage
             Write-Host "`n  $msg。" -ForegroundColor $(if ($ok) { 'Green' } else { 'Yellow' })
             if ($ok) { Prompt-Restart -ActionLabel $msg }
             Read-Host '  按回车返回菜单'
